@@ -55,6 +55,43 @@ def read_records(db, bank, digests):
     return [json.loads(values[digest]) for digest in digests]
 
 
+# Persistent ordered references share complete blocks across nearby checkpoints.
+# Edits and truncations produce their own root and leave earlier roots intact.
+REF_BLOCK_SIZE = 32
+CHECKPOINT_PREFIX = 'r2:'
+
+
+def store_sequence(db, bank, digests):
+    children = digests
+    nested = False
+    while len(children) > REF_BLOCK_SIZE:
+        children = store_records(db, bank, [
+            [nested, children[offset:offset + REF_BLOCK_SIZE]]
+            for offset in range(0, len(children), REF_BLOCK_SIZE)
+        ])
+        nested = True
+    return {'root': store_records(db, bank, [[nested, children]])[0]}
+
+
+def sequence_items(db, bank, sequence, retained=None, cache=None):
+    if isinstance(sequence, list):  # v1 references
+        return sequence
+    if cache is None:
+        cache = {}
+    root = sequence['root']
+    if retained is not None:
+        retained.add(root)
+    if root not in cache:
+        cache[root] = read_records(db, bank, [root])[0]
+    nested, items = cache[root]
+    if not nested:
+        return items
+    missing = list(dict.fromkeys(item for item in items if item not in cache))
+    cache.update(zip(missing, read_records(db, bank, missing)))
+    return [digest for item in items
+            for digest in sequence_items(db, bank, {'root': item}, retained, cache)]
+
+
 def store_host(db, bank, value, *, source_only=False):
     sources = {'': value} if source_only else value
     encoded = {}
@@ -70,33 +107,39 @@ def store_host(db, bank, value, *, source_only=False):
             encoded[source][origin] = {
                 **state,
                 'conversations': [
-                    {**record, 'history': store_records(db, bank, text_history(record['history']))}
+                    {**record, 'history': store_sequence(db, bank, store_records(db, bank, text_history(record['history'])))}
                     for record in state['conversations']
                 ],
             }
-    return 'r:' + compact_json(encoded[''] if source_only else encoded)
+    return CHECKPOINT_PREFIX + compact_json(encoded[''] if source_only else encoded)
 
 
-def read_host(db, bank, raw, *, source_only=False):
-    if not raw.startswith('r:'):
-        return json.loads(raw)
-    value = json.loads(raw[2:])
-    sources = {'': value} if source_only else value
-    for origins in sources.values():
-        if isinstance(origins, dict):
-            for state in origins.values():
-                if isinstance(state, dict):
-                    for record in state.get('conversations', []):
-                        record['history'] = read_records(db, bank, record['history'])
-    return value
+def host_state(raw):
+    prefix, separator, data = raw.partition(':')
+    if separator and prefix in {'r', 'r2'}:
+        return json.loads(data), True
+    return json.loads(raw), False
 
-def host_record_digests(raw, *, source_only=False):
-    if not raw.startswith('r:'):
-        return
-    value = json.loads(raw[2:])
+
+def iter_history_records(value, source_only):
     for origins in ([value] if source_only else value.values()):
         if isinstance(origins, dict):
             for state in origins.values():
                 if isinstance(state, dict):
-                    for record in state.get('conversations', []):
-                        yield from record['history']
+                    yield from state.get('conversations', [])
+
+
+def read_host(db, bank, raw, *, source_only=False):
+    value, referenced = host_state(raw)
+    if referenced:
+        for record in iter_history_records(value, source_only):
+            digests = sequence_items(db, bank, record['history'])
+            record['history'] = read_records(db, bank, digests)
+    return value
+
+
+def host_record_digests(db, bank, raw, retained, cache, *, source_only=False):
+    value, referenced = host_state(raw)
+    if referenced:
+        for record in iter_history_records(value, source_only):
+            retained.update(sequence_items(db, bank, record['history'], retained, cache))

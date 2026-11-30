@@ -18,7 +18,10 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from .checkpoint import host_record_digests, read_host, read_records, store_host, store_records
+from .checkpoint import (
+    CHECKPOINT_PREFIX, host_record_digests, read_host, read_records, sequence_items,
+    store_host, store_records, store_sequence,
+)
 from .scene_policy import normalize as normalize_scene, DEFAULT as DEFAULT_SCENE_POLICY, IMMERSIVE
 
 STATUSES = {"active", "dormant", "archived", "superseded", "expired", "forgotten"}
@@ -58,15 +61,29 @@ def pack_snapshot(value: dict) -> str:
     return "z:" + base64.b64encode(zlib.compress(dumps(value).encode(), 6)).decode()
 
 
+def snapshot_references(value):
+    prefix, separator, encoded = value.partition(":")
+    if separator and prefix in {"r", "r2"}:
+        return unpack_snapshot(encoded)
+    return None
+
+
 def unpack_snapshot(value: str, db=None, bank=None) -> dict:
-    if value.startswith("r:"):
-        state = unpack_snapshot(value[2:])
+    state = snapshot_references(value)
+    if state is not None:
         for key in ("memories", "datasets"):
-            state[key] = read_records(db, bank, state[key])
-        fields = [row.pop("_checkpoint_fields", {}) for row in state["memories"]]
+            state[key] = read_records(db, bank, sequence_items(db, bank, state[key]))
+        rows = state["memories"]
+        fields = [row.pop("_checkpoint_fields", {}) for row in rows]
         restore = iter(read_records(db, bank, [digest for refs in fields for digest in refs.values()]))
-        for row, refs in zip(state["memories"], fields):
+        for row, refs in zip(rows, fields):
             row.update((key, next(restore)) for key in refs)
+        metadata = [(row, row.pop("_checkpoint_metadata")) for row in rows
+                    if "_checkpoint_metadata" in row]
+        for (row, _), spec in zip(metadata, read_records(db, bank, [ref for _, ref in metadata])):
+            base, refs = spec
+            base.update(zip(refs, read_records(db, bank, refs.values())))
+            row["metadata"] = dumps(base)
         return state
     return (
         json.loads(zlib.decompress(base64.b64decode(value[2:])).decode())
@@ -75,20 +92,41 @@ def unpack_snapshot(value: str, db=None, bank=None) -> dict:
     )
 
 
+def compact_metadata(db, bank, raw):
+    if len(raw) <= 1024:
+        return None
+    base = json.loads(raw)
+    # Preserve the original serialized value when it was written in another format.
+    if not isinstance(base, dict) or dumps(base) != raw:
+        return None
+    keys = [key for key, value in base.items() if len(dumps(value)) > 128]
+    if not keys:
+        return None
+    fields = dict(zip(keys, store_records(db, bank, [base[key] for key in keys])))
+    for key in keys:
+        base[key] = None
+    return store_records(db, bank, [[base, fields]])[0]
+
+
 def store_snapshot(db, bank, state):
     state = dict(state)
     memory_rows = []
     for memory in state["memories"]:
         row = dict(memory)
-        fields = [key for key in ("vector", "metadata", "content") if len(row[key]) > 1024]
+        metadata = compact_metadata(db, bank, row["metadata"])
+        if metadata is not None:
+            del row["metadata"]
+            row["_checkpoint_metadata"] = metadata
+        fields = [key for key in ("vector", "metadata", "content") if len(row.get(key, "")) > 1024]
         if fields:
             row["_checkpoint_fields"] = dict(zip(fields, store_records(
                 db, bank, [row.pop(key) for key in fields]
             )))
         memory_rows.append(row)
-    state["memories"] = store_records(db, bank, memory_rows)
-    state["datasets"] = store_records(db, bank, state["datasets"])
-    return "r:" + pack_snapshot(state)
+    state["memories"] = store_sequence(db, bank, store_records(db, bank, memory_rows))
+    state["datasets"] = store_sequence(db, bank, store_records(db, bank, state["datasets"]))
+    return CHECKPOINT_PREFIX + pack_snapshot(state)
+
 
 
 def tokens(text: str) -> set[str]:
@@ -397,21 +435,29 @@ class Engine:
         with self.transaction() as db:
             if db.execute("SELECT 1 FROM rollback_journal LIMIT 1").fetchone():
                 raise RuntimeError("Finish pending rollback before converting checkpoints")
+            converted = set()
             for row in db.execute("""SELECT id,bank,snapshot,host FROM nodes
-                                     WHERE snapshot NOT LIKE 'r:%' OR host NOT LIKE 'r:%' ORDER BY id"""):
+                                     WHERE snapshot NOT LIKE 'r2:%' OR host NOT LIKE 'r2:%' ORDER BY id"""):
                 bank = row["bank"]
                 snapshot, host = row["snapshot"], row["host"]
-                if not snapshot.startswith("r:"):
-                    snapshot = store_snapshot(db, bank, unpack_snapshot(snapshot))
-                if not host.startswith("r:"):
-                    host = store_host(db, bank, json.loads(host))
+                if not snapshot.startswith(CHECKPOINT_PREFIX):
+                    snapshot = store_snapshot(db, bank, unpack_snapshot(snapshot, db, bank))
+                if not host.startswith(CHECKPOINT_PREFIX):
+                    host = store_host(db, bank, read_host(db, bank, host))
                 db.execute("UPDATE nodes SET snapshot=?,host=? WHERE id=?", (snapshot, host, row["id"]))
-            for row in db.execute("SELECT id,bank,host FROM messages WHERE host IS NOT NULL AND host NOT LIKE 'r:%' ORDER BY id"):
-                host = store_host(db, row["bank"], json.loads(row["host"]), source_only=True)
+                converted.add(bank)
+            for row in db.execute("SELECT id,bank,host FROM messages WHERE host IS NOT NULL AND host NOT LIKE 'r2:%' ORDER BY id"):
+                bank = row["bank"]
+                host = store_host(db, bank, read_host(db, bank, row["host"], source_only=True), source_only=True)
                 db.execute("UPDATE messages SET host=? WHERE id=?", (host, row["id"]))
-            for row in db.execute("SELECT id,baseline FROM banks WHERE baseline NOT LIKE 'r:%'"):
-                baseline = store_host(db, row["id"], json.loads(row["baseline"]))
-                db.execute("UPDATE banks SET baseline=? WHERE id=?", (baseline, row["id"]))
+                converted.add(bank)
+            for row in db.execute("SELECT id,baseline FROM banks WHERE baseline NOT LIKE 'r2:%'"):
+                bank = row["id"]
+                baseline = store_host(db, bank, read_host(db, bank, row["baseline"]))
+                db.execute("UPDATE banks SET baseline=? WHERE id=?", (baseline, bank))
+                converted.add(bank)
+            for bank in converted:
+                self._prune_checkpoint_records(db, bank)
 
     def pending(self, bank: str, *, limit=100000) -> list[dict]:
         with self.connect() as db:
@@ -782,19 +828,26 @@ class Engine:
     def _prune_checkpoint_records(self, db, bank):
         retained = set()
         memory_records = set()
+        cache = {}
         baseline = db.execute("SELECT baseline FROM banks WHERE id=?", (bank,)).fetchone()[0]
-        retained.update(host_record_digests(baseline))
+        host_record_digests(db, bank, baseline, retained, cache)
         for snapshot, host in db.execute("SELECT snapshot,host FROM nodes WHERE bank=?", (bank,)):
-            if snapshot.startswith("r:"):
-                state = unpack_snapshot(snapshot[2:])
-                memory_records.update(state["memories"])
-                retained.update(state["datasets"])
-            retained.update(host_record_digests(host))
+            state = snapshot_references(snapshot)
+            if state is not None:
+                memory_records.update(sequence_items(db, bank, state["memories"], retained, cache))
+                retained.update(sequence_items(db, bank, state["datasets"], retained, cache))
+            host_record_digests(db, bank, host, retained, cache)
         for host, in db.execute("SELECT host FROM messages WHERE bank=? AND host IS NOT NULL", (bank,)):
-            retained.update(host_record_digests(host, source_only=True))
+            host_record_digests(db, bank, host, retained, cache, source_only=True)
         retained.update(memory_records)
+        metadata = set()
         for record in read_records(db, bank, memory_records):
             retained.update(record.get("_checkpoint_fields", {}).values())
+            if "_checkpoint_metadata" in record:
+                metadata.add(record["_checkpoint_metadata"])
+        retained.update(metadata)
+        for _, refs in read_records(db, bank, metadata):
+            retained.update(refs.values())
         db.executemany(
             "DELETE FROM checkpoint_records WHERE bank=? AND digest=?",
             ((bank, digest) for digest, in db.execute(

@@ -54,7 +54,7 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
             for key in ('1', '2'):
                 engine.append(bank, route, key, 'assistant', '画面里有一只猫。', host={route: origin})
             with engine.connect() as db:
-                self.assertEqual(db.execute('select count(*) from checkpoint_records').fetchone()[0], 3)
+                self.assertEqual(db.execute('select count(*) from checkpoint_records').fetchone()[0], 4)
             saved = engine.host_at(bank, 2)[route][route]['conversations'][0]['history']
         self.assertEqual(saved[0], history[0])
         self.assertEqual(saved[1]['content'], history[1]['content'][:1])
