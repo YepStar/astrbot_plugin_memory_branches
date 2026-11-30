@@ -31,6 +31,35 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(manager.records['a'].history)[0]['content'],'原始')
         self.assertNotIn('c',manager.records);self.assertEqual(manager.records['b'].history,other)
 
+    async def test_checkpoint_preserves_image_analysis_and_persona_image(self):
+        import tempfile
+        from pathlib import Path
+        from astrbot_plugin_memory_branches.engine import Engine
+
+        route = 'qq_bot:FriendMessage:1'
+        image = 'data:image/png;base64,QUJDRA=='
+        history = [
+            {'role': 'system', 'content': image},
+            {'role': 'user', 'content': [
+                {'type': 'text', 'text': '看图'}, {'type': 'image_url', 'image_url': {'url': image}},
+            ]},
+            {'role': 'assistant', 'content': '画面里有一只猫。'},
+        ]
+        manager = Conversations()
+        manager.records['a'].history = json.dumps(history)
+        origin = await HostHistory(NS(conversation_manager=manager)).snapshot_origin(route)
+        with tempfile.TemporaryDirectory() as directory:
+            engine = Engine(Path(directory) / 'memory.db')
+            bank = engine.create_bank('private', [route])
+            for key in ('1', '2'):
+                engine.append(bank, route, key, 'assistant', '画面里有一只猫。', host={route: origin})
+            with engine.connect() as db:
+                self.assertEqual(db.execute('select count(*) from checkpoint_records').fetchone()[0], 3)
+            saved = engine.host_at(bank, 2)[route][route]['conversations'][0]['history']
+        self.assertEqual(saved[0], history[0])
+        self.assertEqual(saved[1]['content'], history[1]['content'][:1])
+        self.assertEqual(saved[2], history[2])
+
     async def test_mismatched_host_snapshot_rejected(self):
         host=HostHistory(NS(conversation_manager=Conversations()))
         with self.assertRaises(PermissionError):await host.restore({'qq_bot:FriendMessage:2':{}},['qq_bot:FriendMessage:1'])

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .checkpoint import host_record_digests, read_host, read_records, store_host, store_records
 from .scene_policy import normalize as normalize_scene, DEFAULT as DEFAULT_SCENE_POLICY, IMMERSIVE
 
 STATUSES = {"active", "dormant", "archived", "superseded", "expired", "forgotten"}
@@ -57,12 +58,37 @@ def pack_snapshot(value: dict) -> str:
     return "z:" + base64.b64encode(zlib.compress(dumps(value).encode(), 6)).decode()
 
 
-def unpack_snapshot(value: str) -> dict:
+def unpack_snapshot(value: str, db=None, bank=None) -> dict:
+    if value.startswith("r:"):
+        state = unpack_snapshot(value[2:])
+        for key in ("memories", "datasets"):
+            state[key] = read_records(db, bank, state[key])
+        fields = [row.pop("_checkpoint_fields", {}) for row in state["memories"]]
+        restore = iter(read_records(db, bank, [digest for refs in fields for digest in refs.values()]))
+        for row, refs in zip(state["memories"], fields):
+            row.update((key, next(restore)) for key in refs)
+        return state
     return (
         json.loads(zlib.decompress(base64.b64decode(value[2:])).decode())
         if value.startswith("z:")
         else json.loads(value)
     )
+
+
+def store_snapshot(db, bank, state):
+    state = dict(state)
+    memory_rows = []
+    for memory in state["memories"]:
+        row = dict(memory)
+        fields = [key for key in ("vector", "metadata", "content") if len(row[key]) > 1024]
+        if fields:
+            row["_checkpoint_fields"] = dict(zip(fields, store_records(
+                db, bank, [row.pop(key) for key in fields]
+            )))
+        memory_rows.append(row)
+    state["memories"] = store_records(db, bank, memory_rows)
+    state["datasets"] = store_records(db, bank, state["datasets"])
+    return "r:" + pack_snapshot(state)
 
 
 def tokens(text: str) -> set[str]:
@@ -177,6 +203,9 @@ class Engine:
               cursor INTEGER NOT NULL,title TEXT NOT NULL,created REAL NOT NULL,snapshot TEXT NOT NULL,
               host TEXT NOT NULL,source_start INTEGER NOT NULL,trigger TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS node_bank ON nodes(bank,id);
+            CREATE TABLE IF NOT EXISTS checkpoint_records(
+              bank TEXT NOT NULL REFERENCES banks(id) ON DELETE CASCADE,
+              digest TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(bank,digest));
             CREATE TABLE IF NOT EXISTS rollback_journal(bank TEXT PRIMARY KEY,payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS datasets(bank TEXT NOT NULL,name TEXT NOT NULL,payload TEXT NOT NULL,
               PRIMARY KEY(bank,name));
@@ -214,7 +243,7 @@ class Engine:
             "routes": json.loads(row["routes"]),
             **({"global_immersive_memory": self.immersive_memory} if self.immersive_memory is not None else {}),
             "settings": {**DEFAULTS, **json.loads(row["settings"])},
-            "baseline": json.loads(row["baseline"]),
+            "baseline": read_host(db, bank, row["baseline"]),
         }
 
     def bank(self, bank: str) -> dict:
@@ -349,11 +378,40 @@ class Engine:
                     role,
                     content[:32000],
                     timestamp or time.time(),
-                    dumps(host) if host is not None else None,
+                    store_host(db, bank, host, source_only=True) if host is not None else None,
                     dumps(metadata or {}),
                 ),
             ).rowcount
         return bool(inserted)
+
+    def attach_host(self, bank, source, key, host):
+        with self.transaction() as db:
+            self._writable(db, bank)
+            db.execute(
+                "UPDATE messages SET host=? WHERE bank=? AND source=? AND event_key=? AND role='assistant'",
+                (store_host(db, bank, host, source_only=True), bank, source, key),
+            )
+
+    def convert_checkpoints(self):
+        """Convert legacy rollback state transactionally on an offline copy."""
+        with self.transaction() as db:
+            if db.execute("SELECT 1 FROM rollback_journal LIMIT 1").fetchone():
+                raise RuntimeError("Finish pending rollback before converting checkpoints")
+            for row in db.execute("""SELECT id,bank,snapshot,host FROM nodes
+                                     WHERE snapshot NOT LIKE 'r:%' OR host NOT LIKE 'r:%' ORDER BY id"""):
+                bank = row["bank"]
+                snapshot, host = row["snapshot"], row["host"]
+                if not snapshot.startswith("r:"):
+                    snapshot = store_snapshot(db, bank, unpack_snapshot(snapshot))
+                if not host.startswith("r:"):
+                    host = store_host(db, bank, json.loads(host))
+                db.execute("UPDATE nodes SET snapshot=?,host=? WHERE id=?", (snapshot, host, row["id"]))
+            for row in db.execute("SELECT id,bank,host FROM messages WHERE host IS NOT NULL AND host NOT LIKE 'r:%' ORDER BY id"):
+                host = store_host(db, row["bank"], json.loads(row["host"]), source_only=True)
+                db.execute("UPDATE messages SET host=? WHERE id=?", (host, row["id"]))
+            for row in db.execute("SELECT id,baseline FROM banks WHERE baseline NOT LIKE 'r:%'"):
+                baseline = store_host(db, row["id"], json.loads(row["baseline"]))
+                db.execute("UPDATE banks SET baseline=? WHERE id=?", (baseline, row["id"]))
 
     def pending(self, bank: str, *, limit=100000) -> list[dict]:
         with self.connect() as db:
@@ -427,11 +485,12 @@ class Engine:
         result = dict(info["baseline"])
         with self.connect() as db:
             rows = db.execute(
-                "SELECT source,host FROM messages WHERE bank=? AND id<=? AND host IS NOT NULL ORDER BY id",
+                """SELECT source,host FROM messages WHERE id IN (
+                       SELECT MAX(id) FROM messages WHERE bank=? AND id<=? AND host IS NOT NULL GROUP BY source)""",
                 (bank, end),
             )
             for row in rows:
-                result[row["source"]] = json.loads(row["host"])
+                result[row["source"]] = read_host(db, bank, row["host"], source_only=True)
         return result
 
     def _snapshot(self, db, bank) -> dict:
@@ -482,7 +541,7 @@ class Engine:
                     data["summary"][:100],
                     now,
                     "{}",
-                    dumps(plan["host"]),
+                    store_host(db, bank["id"], plan["host"]),
                     plan["start"],
                     plan["trigger"],
                 ),
@@ -555,7 +614,7 @@ class Engine:
             )
             db.execute(
                 "UPDATE nodes SET snapshot=? WHERE id=? AND bank=?",
-                (pack_snapshot(self._snapshot(db, bank["id"])), node, bank["id"]),
+                (store_snapshot(db, bank["id"], self._snapshot(db, bank["id"])), node, bank["id"]),
             )
             return node
 
@@ -641,7 +700,7 @@ class Engine:
             ).fetchone()
             end = previous["cursor"] if previous else 0
             snapshot = (
-                unpack_snapshot(previous["snapshot"])
+                unpack_snapshot(previous["snapshot"], db, bank)
                 if previous
                 else {"memories": [], "datasets": []}
             )
@@ -663,7 +722,7 @@ class Engine:
                 "message_end": message_end,
                 "removed_nodes": removed,
                 "removed_messages": messages,
-                "host": json.loads(previous["host"]) if previous else info["baseline"],
+                "host": read_host(db, bank, previous["host"]) if previous else info["baseline"],
                 "snapshot": snapshot,
             }
 
@@ -712,12 +771,36 @@ class Engine:
                 (bank, plan.get("message_end", plan["cursor"])),
             )
             db.execute("DELETE FROM nodes WHERE bank=? AND id>=?", (bank, plan["node"]))
+            self._prune_checkpoint_records(db, bank)
             db.execute(
                 "UPDATE banks SET cursor=?,revision=revision+1 WHERE id=?",
                 (plan["cursor"], bank),
             )
             db.execute("DELETE FROM rollback_journal WHERE bank=?", (bank,))
         return plan
+
+    def _prune_checkpoint_records(self, db, bank):
+        retained = set()
+        memory_records = set()
+        baseline = db.execute("SELECT baseline FROM banks WHERE id=?", (bank,)).fetchone()[0]
+        retained.update(host_record_digests(baseline))
+        for snapshot, host in db.execute("SELECT snapshot,host FROM nodes WHERE bank=?", (bank,)):
+            if snapshot.startswith("r:"):
+                state = unpack_snapshot(snapshot[2:])
+                memory_records.update(state["memories"])
+                retained.update(state["datasets"])
+            retained.update(host_record_digests(host))
+        for host, in db.execute("SELECT host FROM messages WHERE bank=? AND host IS NOT NULL", (bank,)):
+            retained.update(host_record_digests(host, source_only=True))
+        retained.update(memory_records)
+        for record in read_records(db, bank, memory_records):
+            retained.update(record.get("_checkpoint_fields", {}).values())
+        db.executemany(
+            "DELETE FROM checkpoint_records WHERE bank=? AND digest=?",
+            ((bank, digest) for digest, in db.execute(
+                "SELECT digest FROM checkpoint_records WHERE bank=?", (bank,)
+            ).fetchall() if digest not in retained),
+        )
 
     def journals(self) -> list[dict]:
         with self.connect() as db:
@@ -1072,7 +1155,7 @@ class Engine:
             cursor = retained_end if summary_cursor is None else summary_cursor
             node = db.execute(
                 "INSERT INTO nodes(bank,cursor,title,created,snapshot,host,source_start,trigger) VALUES(?,?,?,?,?,?,0,'migration')",
-                (bank, cursor, title, time.time(), "{}", dumps(host)),
+                (bank, cursor, title, time.time(), "{}", store_host(db, bank, host)),
             ).lastrowid
             db.execute(
                 "UPDATE memories SET node=? WHERE bank=? AND node IS NULL", (node, bank)
@@ -1081,7 +1164,7 @@ class Engine:
             snapshot["retained_end"] = retained_end
             db.execute(
                 "UPDATE nodes SET snapshot=? WHERE id=?",
-                (pack_snapshot(snapshot), node),
+                (store_snapshot(db, bank, snapshot), node),
             )
             db.execute(
                 "UPDATE banks SET cursor=?,revision=revision+1 WHERE id=?",

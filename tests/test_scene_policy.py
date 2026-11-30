@@ -50,7 +50,7 @@ class ScenePolicyTests(unittest.IsolatedAsyncioTestCase):
   self.assertEqual(mem['metadata']['topics'],['亲密互动'])
   self.assertIn('ttl_days',mem['metadata']['atoms'][0])
   with self.engine.connect() as db:
-   snap=unpack_snapshot(db.execute('select snapshot from nodes where id=?',(node,)).fetchone()[0])
+   snap=unpack_snapshot(db.execute('select snapshot from nodes where id=?',(node,)).fetchone()[0],db,self.private)
   self.assertNotIn('虚拟聊天',json.dumps(snap,ensure_ascii=False))
  def test_import_enforces_policy_and_keeps_source_idempotent(self):
   self.assertTrue(self.engine.import_memory(self.private,'legacy','x','两人拥抱。'+DISCLAIMER))

@@ -46,6 +46,7 @@ class MemoryBranchesPlugin(Star):
 
     async def initialize(self):
         await self.service.recover()
+        await asyncio.to_thread(self.engine.convert_checkpoints)
         self._ready = True
         public = self.engine.route("bilibili:public")
         if public:
@@ -309,11 +310,7 @@ class MemoryBranchesPlugin(Star):
                 metadata={"umo": turn["origin"]},
             )
             # A legacy compatibility hook may have already inserted the same row; attach the host checkpoint.
-            with self.engine.transaction() as db:
-                db.execute(
-                    "UPDATE messages SET host=? WHERE bank=? AND source=? AND event_key=? AND role='assistant'",
-                    (dumps(host), bank, source, event_key),
-                )
+            self.engine.attach_host(bank, source, event_key, host)
             self.kick(bank)
         except Exception:
             logger.exception("Failed to capture completed memory turn")
