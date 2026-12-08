@@ -1,9 +1,9 @@
 {
-  "version": "1.3.3",
+  "version": "1.3.4",
   "files": {
     ".astrbot-plugin/i18n/zh-CN.json": "9792d64540ed56ec319ab2bda15d588a0c6a46280635a370b6ba0e0c7603de52",
     ".gitignore": "946ad9e2acccc6db4d9f1ec7fa71e101746f8172af2498d52d6b55d8f8eac46c",
-    "CHANGELOG.md": "da3b7ea0bbbc88e653ffdfebe42d9d5433d0fa4c70b4cb5d9f519dbdeda6d4a5",
+    "CHANGELOG.md": "73b631f9d6140168d9e7e2761ba837f4e6b95b9122bfab242ae2ecf92c186940",
     "README.md": "b678adad51fe08fcb50264ff7b35c6048eb5849124fa983a37bc227341a2aad0",
     "__init__.py": "59ea8dd12b042bb0ef2369f417d18e8f6769288e39269ac7d83b33938734c792",
     "_conf_schema.json": "d80e4f8b72bcdf98ad32f6f696c6523a0776ee64dd686677e6f30c11e7cf3a93",
@@ -12,8 +12,9 @@
     "docs/使用与技术参考.md": "ef8eac96d2601cb50752d2ce816a44c0cfa71da0d50dacb107890f0d0e8af13a",
     "engine.py": "189e87843a2abc784b12466ff30651247d87bf2dda53f45034b31fe3360e66d5",
     "integrations/bili_shared_memory_backend.py": "3e1b7df14e3be477dccca12eaeffd24047db9d817843357a0fa83829a2327a59",
+    "logo.png": "2890b53e9238ec5547e12735f4007deafcb688a91eb7dc92368100539e2072ce",
     "main.py": "2d3a4a8cc6e40668106e25232dc78d14fa691b45ab8c7dec7e37936e4f71838c",
-    "metadata.yaml": "90243adb8d581eb206feb8c479c4585b90e4c11b22a7499e89e4c57668f43d9d",
+    "metadata.yaml": "919d99da43c5f8e750091b6faa9de3ad53a1f96d41a8553a746a55e0426d4fa0",
     "migration.py": "765ed89a28899e55c0448fd8f65cbb36a9115a0f86c17e30f8ae788462cbaac6",
     "pages/dashboard/app.js": "eff4af5d9cd631ce651141108dcd86f10020d3408b6f6d9e2a6ae4f41eb8a2c9",
     "pages/dashboard/graph-layout.js": "18b38ea15933e620b40a14b91f29c385611b45a4fdac9b01c176db324dee7f7f",
