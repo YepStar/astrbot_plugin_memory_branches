@@ -4,11 +4,14 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from quart import Quart
 
 # Skip on a standalone Python installation; engine tests remain independent.
 try:
+    from astrbot.api.provider import ProviderRequest
+    from astrbot.core.agent import message as agent_message
+    from astrbot.core.agent.message import TextPart
     from astrbot_plugin_memory_branches.main import MemoryBranchesPlugin
 except ImportError:
     MemoryBranchesPlugin=None
@@ -38,8 +41,38 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                 def set_extra(self,key,value):self.extra[key]=value
                 def get_result(self):return NS(get_plain_text=lambda:'最终可见回复')
                 def stop_event(self):raise AssertionError('unexpected stop')
-            event=Event();req=NS(prompt='我喜欢音乐',system_prompt='test')
-            await plugin.recall_request(event,req)
+            event = Event()
+            req = ProviderRequest(prompt="我喜欢音乐", system_prompt="固定人格提示")
+            existing = TextPart(text="其他插件提供的资料")
+            req.extra_user_content_parts.append(existing)
+            plugin.engine.put_dataset(bank, "styles.json", {
+                "patterns": [{"description": "用短句", "example": "好，收到。"}],
+            })
+            recall = AsyncMock(return_value={
+                "matches": [{"content": "用户喜欢摇滚", "node": "fixture"}],
+            })
+            with patch.object(plugin.service, "recall", recall):
+                await plugin.recall_request(event, req)
+                await plugin.recall_request(event, req)
+            recall.assert_awaited_once()
+            self.assertEqual(req.system_prompt, "固定人格提示")
+            self.assertEqual(len(req.extra_user_content_parts), 2)
+            self.assertIs(req.extra_user_content_parts[0], existing)
+            temporary = req.extra_user_content_parts[1]
+            self.assertIn("用户喜欢摇滚", temporary.text)
+            self.assertIn("用短句", temporary.text)
+            assembled = await req.assemble_context()
+            self.assertTrue(assembled["content"][-1]["_no_save"])
+            if hasattr(agent_message, "load_messages"):
+                restored = agent_message.dump_messages(agent_message.load_messages([assembled]))
+            else:
+                restored = agent_message.dump_messages_with_checkpoints(
+                    agent_message.bind_checkpoint_messages([assembled])
+                )
+            self.assertEqual(restored[0]["content"], [
+                {"type": "text", "text": "我喜欢音乐"},
+                {"type": "text", "text": "其他插件提供的资料"},
+            ])
             await plugin.capture_response(event,NS(role='assistant',tools_call_name=[],completion_text='模型初稿'))
             manager.records['a'].history=json.dumps([{'role':'user','content':'我喜欢音乐'},{'role':'assistant','content':'最终可见回复'}])
             await plugin.capture_sent(event)
